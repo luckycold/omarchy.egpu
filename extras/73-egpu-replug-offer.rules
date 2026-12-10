@@ -1,0 +1,4 @@
+# lucky.egpu: a Thunderbolt peripheral just appeared. Offer to bring the eGPU
+# back. The helper only notifies; choosing Reattach is what runs `egpu reattach`.
+ACTION=="add", SUBSYSTEM=="thunderbolt", ENV{DEVTYPE}=="thunderbolt_device", \
+  RUN+="/usr/bin/systemd-run --collect --no-block --unit=egpu-replug-%k /usr/local/libexec/egpu-replug-offer /sys%p"

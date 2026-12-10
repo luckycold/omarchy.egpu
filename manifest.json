@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "lucky.egpu",
   "name": "eGPU",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Luke Williams",
   "license": "MIT",
   "description": "Thunderbolt eGPU status, one-click safe eject, and run-on-eGPU launching.",
