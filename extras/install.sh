@@ -7,6 +7,8 @@
 #   - offload-only udev rule, staged in /usr/local/share/egpu and activated at
 #     next boot by egpu-offload-only-activate.service (never live: changing the
 #     seat of a GPU Hyprland holds would yank it from the running session)
+#   - replug offer /usr/local/libexec/egpu-replug-offer and its udev rule.
+#     Plugging in notifies with a Reattach action; it does not scan PCI itself.
 #
 #   install.sh            install everything (uses sudo)
 #   install.sh --menu     only (re)write the menu block
@@ -55,6 +57,11 @@ system_install() {
   sudo mv /etc/sudoers.d/egpu-eject.new /etc/sudoers.d/egpu-eject
   sudo install -Dm644 "$here/72-egpu-offload-only.rules" /usr/local/share/egpu/72-egpu-offload-only.rules
   sudo install -Dm644 "$here/egpu-offload-only-activate.service" /etc/systemd/system/egpu-offload-only-activate.service
+  # The replug rule only notifies. It does not change a GPU's seat, so it is
+  # safe to load while Hyprland is running. The seat rule stays staged.
+  sudo install -Dm755 "$here/egpu-replug-offer" /usr/local/libexec/egpu-replug-offer
+  sudo install -Dm644 "$here/73-egpu-replug-offer.rules" /etc/udev/rules.d/73-egpu-replug-offer.rules
+  sudo udevadm control --reload || true
   sudo systemctl daemon-reload
   sudo systemctl enable egpu-offload-only-activate.service >/dev/null
 }
@@ -62,7 +69,8 @@ system_install() {
 system_remove() {
   sudo systemctl disable egpu-offload-only-activate.service >/dev/null 2>&1 || true
   sudo rm -f /etc/systemd/system/egpu-offload-only-activate.service /usr/local/share/egpu/72-egpu-offload-only.rules \
-    /etc/udev/rules.d/72-egpu-offload-only.rules /etc/sudoers.d/egpu-eject /usr/local/libexec/egpu-pci-ctl
+    /etc/udev/rules.d/72-egpu-offload-only.rules /etc/udev/rules.d/73-egpu-replug-offer.rules \
+    /etc/sudoers.d/egpu-eject /usr/local/libexec/egpu-pci-ctl /usr/local/libexec/egpu-replug-offer
   sudo rmdir /usr/local/share/egpu 2>/dev/null || true
   sudo systemctl daemon-reload
   sudo udevadm control --reload || true
@@ -77,6 +85,11 @@ case ${1:-} in
     if [[ -f /etc/udev/rules.d/72-egpu-offload-only.rules ]]; then echo "offload-only rule: active"
     elif [[ -f /usr/local/share/egpu/72-egpu-offload-only.rules ]]; then echo "offload-only rule: staged (activates at next boot)"
     else echo "offload-only rule: missing"; fi
+    if [[ -x /usr/local/libexec/egpu-replug-offer && -f /etc/udev/rules.d/73-egpu-replug-offer.rules ]]; then
+      echo "replug offer: installed"
+    else
+      echo "replug offer: missing"
+    fi
     ;;
   --menu) menu_edit add ;;
   --remove)

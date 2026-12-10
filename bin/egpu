@@ -2,20 +2,26 @@
 # egpu: status, offload launcher, and safe eject for a Thunderbolt/USB4 eGPU.
 # Part of the lucky.egpu Omarchy plugin (~/.config/omarchy/plugins/lucky.egpu).
 #
-#   egpu status [--json|--notify] attached / ejected / absent, plus who drives it
-#   egpu run <cmd> [args...]    run one app on the eGPU (Mesa PRIME offload)
-#   egpu run-picker             pick an installed app and run it on the eGPU
-#   egpu holders                list processes holding the eGPU's DRM nodes
+#   egpu status [--json|--notify]  attached / ejected / absent, plus who drives it
+#   egpu run <cmd> [args...]       run one app on the eGPU (Mesa PRIME offload)
+#   egpu run-picker                pick an installed app and run it on the eGPU
+#   egpu holders                   list active and idle holders of the eGPU
 #   egpu eject [--dry-run] [--yes|--close-apps]
-#                               prepare the eGPU for unplugging
-#   egpu reattach               bring an ejected (still plugged) eGPU back
+#                                  unplug prep; closes only holders that use the GPU
+#   egpu reattach                  authorize, rescan, and bring the eGPU back
 #
 # Privileged steps go through /usr/local/libexec/egpu-pci-ctl via the narrow
 # sudoers rule in /etc/sudoers.d/egpu-eject.
 set -uo pipefail
 
-HELPER=/usr/local/libexec/egpu-pci-ctl
+HELPER=${EGPU_HELPER:-/usr/local/libexec/egpu-pci-ctl}
+PROC=${EGPU_PROC:-/proc}
+SYS=${EGPU_SYS:-/sys}
+DEV=${EGPU_DEV:-/dev}
 STATE=${XDG_RUNTIME_DIR:-/tmp}/egpu-ejected
+WAIT_SECS=${EGPU_WAIT_SECS:-20}
+WAIT_INTERVAL=${EGPU_WAIT_INTERVAL:-0.25}
+AUTH_SETTLE=${EGPU_AUTH_SETTLE:-0.5}
 ICON=$'\U000f08ae'   # nf-md-expansion_card
 
 notify() {
@@ -30,8 +36,10 @@ graphical() { [[ -n ${WAYLAND_DISPLAY:-} && ! -t 0 ]]; }
 
 # Print "<card sysfs> <pci sysfs>" for the removable display GPU, if any.
 find_gpu() {
-  local c base dev
-  for c in /sys/class/drm/card[0-9]*; do
+  local c base dev root=$SYS/class/drm
+  [[ -d $root ]] || return 1
+  for c in "$root"/card[0-9]*; do
+    [[ -e $c ]] || continue
     base=${c##*/}
     [[ $base == *-* ]] && continue
     [[ -f $c/device/removable && $(<"$c/device/removable") == removable && -f $c/device/class ]] || continue
@@ -48,8 +56,8 @@ gpu_vars() {
   line=$(find_gpu) || return 1
   CARD_SYS=${line%% *}; PCI_SYS=${line#* }
   PCI=${PCI_SYS##*/}
-  CARD=/dev/dri/${CARD_SYS##*/}
-  RENDER=$(readlink -f "/dev/dri/by-path/pci-$PCI-render" 2>/dev/null || true)
+  CARD=$DEV/dri/${CARD_SYS##*/}
+  RENDER=$(readlink -f "$DEV/dri/by-path/pci-$PCI-render" 2>/dev/null || true)
   VENDOR=$(<"$PCI_SYS/vendor"); DEVICE=$(<"$PCI_SYS/device")
   local cache="${XDG_RUNTIME_DIR:-/tmp}/egpu-name-$PCI"
   local key="$VENDOR:$DEVICE" ckey="" cname=""
@@ -71,29 +79,141 @@ gpu_vars() {
 # Thunderbolt peripherals currently attached (by sysfs path), for the ejected state.
 tb_present() { [[ -n ${1:-} && -e $1 ]]; }
 
-# pid<TAB>comm for every process holding the eGPU card or render node.
+# More than 1 MiB. drm fdinfo memory values are KiB unless the line says otherwise.
+vram_over_mib() {
+  local n=$1 u=${2:-KiB}
+  [[ $n =~ ^[0-9]+$ ]] || return 1
+  n=$((10#$n))
+  case ${u,,} in
+    mib|mb) (( n > 1 )) ;;
+    gib|gb) (( n > 0 )) ;;
+    b|bytes) (( n > 1048576 )) ;;
+    *) (( n > 1024 )) ;;
+  esac
+}
+
+# Active when an engine has run or VRAM use is over 1 MiB.
+# drm-memory-vram is the older amdgpu key; newer kernels print drm-resident-vram
+# (real usage) and drm-total-vram (virtual). Resident wins when both exist.
+# Unreadable fdinfo counts as active: we will not assume an idle client.
+fd_is_active() {
+  local info=$1 line key rest val unit
+  local have_resident=0 resident_hot=0 total_hot=0 engine_hot=0
+  [[ -r $info ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line == drm-* ]] || continue
+    key=${line%%:*}
+    rest=${line#*:}
+    read -r val unit _ <<<"$rest"
+    [[ ${val:-} =~ ^[0-9]+$ ]] || continue
+    case $key in
+      drm-engine-*)
+        (( 10#$val > 0 )) && engine_hot=1
+        ;;
+      drm-memory-vram|drm-resident-vram)
+        have_resident=1
+        vram_over_mib "$val" "${unit:-}" && resident_hot=1
+        ;;
+      drm-total-vram)
+        vram_over_mib "$val" "${unit:-}" && total_hot=1
+        ;;
+    esac
+  done <"$info"
+  (( engine_hot )) && return 0
+  if (( have_resident )); then
+    (( resident_hot )) && return 0
+    return 1
+  fi
+  (( total_hot )) && return 0
+  return 1
+}
+
+# pid, comm, node, active|idle. One row per process; any active fd wins.
 holders() {
-  local args=() f pid t comm
+  local args=() f rel pid fdn t comm cls
   [[ -n ${CARD:-} ]] && args+=(-lname "$CARD")
-  [[ -n ${RENDER:-} ]] && { (( ${#args[@]} )) && args+=(-o); args+=(-lname "$RENDER"); }
+  if [[ -n ${RENDER:-} && $RENDER != "${CARD:-}" ]]; then
+    (( ${#args[@]} )) && args+=(-o)
+    args+=(-lname "$RENDER")
+  fi
   (( ${#args[@]} )) || return 0
-  find /proc/[0-9]*/fd -maxdepth 1 \( "${args[@]}" \) 2>/dev/null |
+  find "$PROC"/[0-9]*/fd -maxdepth 1 \( "${args[@]}" \) 2>/dev/null |
     while read -r f; do
-      pid=${f#/proc/}; pid=${pid%%/*}
+      rel=${f#"$PROC"/}
+      pid=${rel%%/*}
+      [[ $pid =~ ^[0-9]+$ ]] || continue
       [[ $pid == "$$" || $pid == "$BASHPID" ]] && continue
+      fdn=${f##*/}
       t=$(readlink "$f" 2>/dev/null) || continue
-      comm=$(<"/proc/$pid/comm") 2>/dev/null || comm=""
-      printf '%s\t%s\t%s\n' "$pid" "$comm" "${t##*/}"
-    done | sort -u -t$'\t' -k1,1
+      comm=$(<"$PROC/$pid/comm") 2>/dev/null || comm=""
+      comm=${comm//$'\n'/}
+      if fd_is_active "$PROC/$pid/fdinfo/$fdn"; then cls=active; else cls=idle; fi
+      printf '%s\t%s\t%s\t%s\n' "$pid" "$comm" "${t##*/}" "$cls"
+    done | awk -F'\t' '
+      NF < 4 || $1 !~ /^[0-9]+$/ { next }
+      {
+        pid = $1
+        if (!(pid in seen)) {
+          seen[pid] = 1
+          order[++n] = pid
+          comm[pid] = $2
+          node[pid] = $3
+          cls[pid] = $4
+        }
+        if ($4 == "active") {
+          cls[pid] = "active"
+          comm[pid] = $2
+          node[pid] = $3
+        }
+      }
+      END {
+        for (i = 1; i <= n; i++) {
+          pid = order[i]
+          printf "%s\t%s\t%s\t%s\n", pid, comm[pid], node[pid], cls[pid]
+        }
+      }
+    '
+}
+
+rows_where() { awk -F'\t' -v want="$2" '$4 == want' <<<"$1"; }
+
+print_holder_rows() {
+  [[ -n ${1:-} ]] || return 0
+  awk -F'\t' 'NF >= 3 { printf "  %s\t%s\t%s\n", $1, $2, $3 }' <<<"$1" | sort -t$'\t' -k2,2
+}
+
+holder_names() {
+  [[ -n ${1:-} ]] || return 0
+  awk -F'\t' 'NF >= 2 && $2 != "" { print $2 }' <<<"$1" | sort -u | paste -sd, - | sed 's/,/, /g'
+}
+
+# Test seam: EGPU_KILL_LOG records the signal instead of delivering it.
+signal_pids() {
+  local sig=$1 pid
+  shift
+  (( $# )) || return 0
+  for pid in "$@"; do
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+  done
+  if [[ -n ${EGPU_KILL_LOG:-} ]]; then
+    {
+      printf '%s' "$sig"
+      printf ' %s' "$@"
+      printf '\n'
+    } >>"$EGPU_KILL_LOG"
+    return 0
+  fi
+  kill "$sig" "$@" 2>/dev/null || true
 }
 
 compositor_holds() {
   local pids=() dirs=() pid
-  mapfile -t pids < <(pgrep -x Hyprland)
+  mapfile -t pids < <(pgrep -x Hyprland || true)
   for pid in "${pids[@]}"; do
-    [[ -d /proc/$pid/fd ]] && dirs+=("/proc/$pid/fd")
+    [[ $pid =~ ^[0-9]+$ && -d $PROC/$pid/fd ]] && dirs+=("$PROC/$pid/fd")
   done
   (( ${#dirs[@]} )) || return 1
+  [[ -n ${CARD:-} ]] || return 1
   [[ -n $(find "${dirs[@]}" -maxdepth 1 -lname "$CARD" -print -quit 2>/dev/null) ]]
 }
 
@@ -101,6 +221,7 @@ compositor_holds() {
 egpu_outputs() {
   local card_base=${CARD_SYS##*/} s
   for s in "$CARD_SYS"/"$card_base"-*; do
+    [[ -e $s ]] || continue
     [[ -f $s/status && $(<"$s/status") == connected ]] || continue
     s=${s##*/}; echo "${s#*-}"
   done
@@ -114,6 +235,7 @@ cmd_status() {
     compositor_holds && comp=true
     local card_base=${CARD_SYS##*/} s
     for s in "$CARD_SYS"/"$card_base"-*; do
+      [[ -e $s ]] || continue
       [[ -f $s/status && $(<"$s/status") == connected ]] || continue
       s=${s##*/}
       outs+="${outs:+,}${s#*-}"
@@ -193,7 +315,50 @@ cmd_run_picker() {
 
 cmd_holders() {
   gpu_vars || { echo "No eGPU attached"; return 0; }
-  holders | sort -k2,2 -u -t$'\t'
+  local rows active idle
+  rows=$(holders || true)
+  active=$(rows_where "$rows" active)
+  idle=$(rows_where "$rows" idle)
+  if [[ -z $active && -z $idle ]]; then
+    echo "No processes hold the eGPU."
+    return 0
+  fi
+  echo "Active (using the GPU):"
+  if [[ -n $active ]]; then print_holder_rows "$active"; else echo "  none"; fi
+  echo "Idle (open, not using the GPU):"
+  if [[ -n $idle ]]; then print_holder_rows "$idle"; else echo "  none"; fi
+}
+
+# Prints the chosen mode by assigning the caller's variable. Names go to the tty.
+prompt_tty() {
+  local -n _mode=$1
+  local names=$2 count=$3 idle_rows=$4 ans
+  while true; do
+    echo "The eGPU is in use by: ${names:-unknown}"
+    echo "  e  Eject anyway (leave every app running)"
+    echo "  c  Close active apps, then eject"
+    echo "  i  Show idle holder names"
+    echo "  q  Cancel"
+    echo "Choice [q]: "
+    if ! read -r ans; then
+      echo "cancelled"
+      exit 0
+    fi
+    case ${ans,,} in
+      e|eject|y|yes) _mode=yes; return 0 ;;
+      c|close) _mode=close; return 0 ;;
+      i|idle|names)
+        if (( count > 0 )); then
+          echo "Idle holders (not using the GPU; they will not be closed):"
+          print_holder_rows "$idle_rows"
+        else
+          echo "No idle holders."
+        fi
+        ;;
+      q|cancel|"") echo "cancelled"; exit 0 ;;
+      *) echo "Choose e, c, i, or q." ;;
+    esac
+  done
 }
 
 cmd_eject() {
@@ -218,46 +383,71 @@ cmd_eject() {
     (( dry )) || notify -u critical "eGPU: can't eject safely" "$msg"
     exit 3
   fi
-  local list apps
-  list=$(holders)
-  apps=$(printf '%s\n' "$list" | awk -F'\t' 'NF{print $2}' | sort -u | paste -sd, - | sed 's/,/, /g')
-  if [[ -n $list ]]; then
-    echo "Processes holding the eGPU:"; printf '%s\n' "$list" | sed 's/^/  /'
+  local rows active idle active_names idle_count top polls nap
+  rows=$(holders || true)
+  active=$(rows_where "$rows" active)
+  idle=$(rows_where "$rows" idle)
+  active_names=$(holder_names "$active")
+  idle_count=$(awk -F'\t' '$4 == "idle" { c++ } END { print c + 0 }' <<<"$rows")
+  if [[ -n $active ]]; then
+    echo "Active holders (using the GPU):"
+    print_holder_rows "$active"
   else
-    echo "No processes hold the eGPU."
+    echo "No active holders."
   fi
-  local top
+  if (( idle_count > 0 )); then
+    echo "Idle holders: $idle_count (not using the GPU; they will not be closed). Run 'egpu holders' for names."
+  fi
   top=$(sudo -n "$HELPER" status 2>/dev/null | awk -F= '/^top=/{print $2}')
   echo "Would remove PCI subtree at ${top:-?} (then notify 'Safe to unplug')."
   if (( dry )); then echo "dry run: nothing changed"; exit 0; fi
 
-  if [[ -n $list && $mode == ask ]]; then
-    if graphical; then
+  if [[ -n $active && $mode == ask ]]; then
+    if graphical && command -v omarchy-menu-select >/dev/null 2>&1; then
+      local title="eGPU in use by: ${active_names:-unknown}"
+      (( idle_count > 0 )) && title+=". ${idle_count} idle (left open)"
       local c
-      c=$(omarchy-menu-select "eGPU in use by: $apps" \
+      c=$(omarchy-menu-select "$title" \
             "$ICON"$'\t'"Eject anyway"$'\t'"apps lose the eGPU and fall back or restart their GPU process" \
-            $'\U000f0156'$'\t'"Close these apps, then eject" \
+            $'\U000f0156'$'\t'"Close active apps, then eject" \
             $'\U000f0156'$'\t'"Cancel" -- --width 560) || exit 0
       case $c in
-        "Eject anyway"*) mode=yes ;;
-        "Close these apps"*) mode=close ;;
+        *"Eject anyway"*) mode=yes ;;
+        *"Close active apps"*) mode=close ;;
         *) echo "cancelled"; exit 0 ;;
       esac
+    elif [[ -t 0 ]]; then
+      prompt_tty mode "$active_names" "$idle_count" "$idle"
     else
-      echo "Re-run with --yes to eject anyway, or --close-apps to close them first." >&2
+      echo "eGPU is in use by: ${active_names:-unknown}" >&2
+      if (( idle_count > 0 )); then
+        echo "Idle holders: $idle_count (not using the GPU; they will not be closed)." >&2
+      fi
+      echo "Re-run with --yes to eject anyway, or --close-apps to close the active apps first." >&2
       exit 1
     fi
   fi
-  if [[ $mode == close && -n $list ]]; then
-    local pids; pids=$(printf '%s\n' "$list" | awk -F'\t' 'NF{print $1}')
-    kill -TERM $pids 2>/dev/null || true
-    for _ in {1..10}; do sleep 0.5; [[ -z $(holders) ]] && break; done
+  # Idle holders are never signalled. After the device is unplugged their next
+  # ioctl fails, and Chromium respawns its GPU process.
+  if [[ $mode == close && -n $active ]]; then
+    local pids=()
+    mapfile -t pids < <(awk -F'\t' '$1 ~ /^[0-9]+$/ { print $1 }' <<<"$active")
+    if (( ${#pids[@]} )) && [[ -n ${pids[0]:-} ]]; then
+      signal_pids -TERM "${pids[@]}"
+    fi
+    polls=${EGPU_CLOSE_POLLS:-10}
+    nap=${EGPU_CLOSE_SLEEP:-0.5}
+    local _
+    for ((_ = 0; _ < polls; _++)); do
+      [[ -z $(rows_where "$(holders || true)" active) ]] && break
+      sleep "$nap"
+    done
   fi
 
   # Remember which Thunderbolt device carried the GPU, so status can show
   # "ejected" until it is physically unplugged.
-  local tb=""
-  for t in /sys/bus/thunderbolt/devices/*/device_name; do
+  local tb="" t
+  for t in "$SYS"/bus/thunderbolt/devices/*/device_name; do
     [[ -e $t ]] || continue
     if grep -qi -E 'gpu|graphics' "$t"; then tb=$(dirname "$t"); break; fi
   done
@@ -266,17 +456,125 @@ cmd_eject() {
     notify -u critical "eGPU" "Eject failed; see 'egpu eject' in a terminal"
     exit 1
   fi
-  [[ -n $tb ]] && echo "$tb" >"$STATE" || : >"$STATE"
+  if [[ -n $tb ]]; then
+    printf '%s\n' "$tb" >"$STATE"
+  else
+    : >"$STATE"
+  fi
   notify "eGPU ejected" "Safe to unplug."
   echo "Safe to unplug."
 }
 
+# Authorize Thunderbolt devices that are connected but not yet authorized.
+# Returns 0 when at least one authorize was attempted.
+authorize_thunderbolt() {
+  local dev auth uuid name tried=0 root=$SYS/bus/thunderbolt/devices
+  [[ -d $root ]] || return 1
+  for dev in "$root"/*; do
+    [[ -f $dev/authorized && -f $dev/unique_id ]] || continue
+    auth=$(<"$dev/authorized") || continue
+    [[ $auth == 0 ]] || continue
+    uuid=$(<"$dev/unique_id") || continue
+    uuid=${uuid//[[:space:]]/}
+    [[ -n $uuid ]] || continue
+    if [[ -r $dev/device_name ]]; then
+      name=$(<"$dev/device_name")
+    else
+      name="Thunderbolt device"
+    fi
+    name=${name//$'\n'/}
+    [[ -n $name ]] || name="Thunderbolt device"
+    echo "Authorizing Thunderbolt device $name ($uuid)"
+    tried=1
+    if command -v boltctl >/dev/null 2>&1; then
+      boltctl authorize "$uuid" || echo "WARNING: boltctl authorize $uuid failed; continuing with PCI rescan." >&2
+    else
+      echo "WARNING: $name is not authorized and boltctl is not installed." >&2
+    fi
+  done
+  (( tried ))
+}
+
+# Card node and render node both have to exist. Render nodes show up slightly
+# after the card on some enclosures.
+wait_for_gpu() {
+  local deadline now
+  deadline=$(( $(date +%s) + WAIT_SECS ))
+  while true; do
+    if gpu_vars && [[ -e $CARD && -n ${RENDER:-} && -e $RENDER ]]; then
+      return 0
+    fi
+    now=$(date +%s)
+    (( now >= deadline )) && return 1
+    sleep "$WAIT_INTERVAL"
+  done
+}
+
+# Sets SEAT_OK=1 when the offload-only rule applied. Warns otherwise.
+check_seat() {
+  local props prop seat=""
+  SEAT_VALUE=""
+  SEAT_OK=0
+  if ! command -v udevadm >/dev/null 2>&1; then
+    echo "WARNING: udevadm is not available, so ID_SEAT=seat-egpu on $CARD was not verified."
+    echo "Hyprland may grab this eGPU. Run extras/install.sh and reboot once."
+    return
+  fi
+  if ! props=$(udevadm info -q property -n "$CARD" 2>/dev/null); then
+    echo "WARNING: could not read udev properties for $CARD."
+    echo "Hyprland may grab this eGPU if ID_SEAT is not seat-egpu."
+    return
+  fi
+  while IFS= read -r prop; do
+    [[ $prop == ID_SEAT=* ]] && seat=${prop#ID_SEAT=}
+  done <<<"$props"
+  SEAT_VALUE=$seat
+  if [[ $seat == seat-egpu ]]; then
+    SEAT_OK=1
+    echo "Seat rule: ID_SEAT=seat-egpu on $CARD (Hyprland will not grab it)."
+    return
+  fi
+  echo "WARNING: ID_SEAT on $CARD is '${seat:-unset}', not seat-egpu."
+  echo "Hyprland may grab this eGPU and eject would then crash the session."
+  echo "Run extras/install.sh and reboot once so the offload-only udev rule applies."
+}
+
+notify_seat() {
+  local headline=$1 body=$2
+  check_seat
+  if (( SEAT_OK )); then
+    notify "$headline" "$body"
+    return 0
+  fi
+  notify -u critical "eGPU: seat rule missing" \
+    "$body ID_SEAT on $CARD is '${SEAT_VALUE:-unset}', not seat-egpu. Hyprland may grab it."
+}
+
 cmd_reattach() {
-  if gpu_vars; then echo "eGPU already attached"; exit 0; fi
-  sudo -n "$HELPER" rescan || { notify "eGPU" "Reattach failed"; exit 1; }
-  sleep 2
+  if gpu_vars; then
+    echo "eGPU already attached: $NAME ($PCI)"
+    notify_seat "eGPU" "Already attached: $NAME"
+    rm -f "$STATE"
+    exit 0
+  fi
+  if authorize_thunderbolt; then
+    sleep "$AUTH_SETTLE"
+  fi
+  echo "Rescanning PCI..."
+  if ! sudo -n "$HELPER" rescan; then
+    notify "eGPU" "Reattach failed"
+    echo "Reattach failed" >&2
+    exit 1
+  fi
+  echo "Waiting for the eGPU card and render nodes..."
+  if ! wait_for_gpu; then
+    notify "eGPU" "No eGPU found after rescan; is it plugged in?"
+    echo "No eGPU found after rescan; is it plugged in?" >&2
+    exit 1
+  fi
   rm -f "$STATE"
-  if gpu_vars; then notify "eGPU" "eGPU is back: $NAME"; echo "reattached"; else notify "eGPU" "No eGPU found after rescan; is it plugged in?"; exit 1; fi
+  notify_seat "eGPU reattached" "$NAME is back."
+  echo "$NAME is back."
 }
 
 case ${1:-status} in
@@ -292,6 +590,6 @@ case ${1:-status} in
   holders) cmd_holders ;;
   eject) shift; cmd_eject "$@" ;;
   reattach) cmd_reattach ;;
-  -h|--help|help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help|help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) echo "unknown command: $1 (try egpu help)" >&2; exit 2 ;;
 esac

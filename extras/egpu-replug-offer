@@ -1,0 +1,105 @@
+#!/bin/bash
+# Offer to reattach a replugged eGPU. Installed at
+# /usr/local/libexec/egpu-replug-offer and started from udev.
+#
+# This script never rescans PCI. The notification's Reattach action runs
+# `egpu reattach`, which is what authorizes the Thunderbolt device and rescans.
+set -euo pipefail
+
+SETTLE=${EGPU_REPLUG_SETTLE_SECS:-8}
+
+gpu_like() {
+  local dev=$1 name="" vendor="" blob
+  [[ -n $dev && -d $dev ]] || return 1
+  [[ -r $dev/device_name ]] && name=$(<"$dev/device_name")
+  [[ -r $dev/vendor_name ]] && vendor=$(<"$dev/vendor_name")
+  blob="$name $vendor"
+  grep -qiE 'gpu|graphics|radeon|nvidia|geforce|trebleet|egpu|navi' <<<"$blob"
+}
+
+resolve_cli() {
+  if [[ -n ${EGPU_CLI:-} && -x ${EGPU_CLI:-} ]]; then
+    printf '%s\n' "$EGPU_CLI"
+    return 0
+  fi
+  local c
+  for c in "$HOME/.local/bin/egpu" \
+    "$HOME/.config/omarchy/plugins/lucky.egpu/bin/egpu"; do
+    if [[ -x $c ]]; then
+      printf '%s\n' "$c"
+      return 0
+    fi
+  done
+  return 1
+}
+
+dispatch_user() {
+  local uid user runtime
+  command -v loginctl >/dev/null 2>&1 || exit 0
+  while read -r _ uid user _; do
+    [[ $uid =~ ^[0-9]+$ ]] || continue
+    runtime=/run/user/$uid
+    [[ -S $runtime/bus ]] || continue
+    if command -v runuser >/dev/null 2>&1; then
+      runuser -u "$user" -- env \
+        XDG_RUNTIME_DIR="$runtime" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+        EGPU_REPLUG_AS_USER=1 \
+        "$0" "$@" || true
+    else
+      sudo -u "$user" env \
+        XDG_RUNTIME_DIR="$runtime" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus" \
+        EGPU_REPLUG_AS_USER=1 \
+        "$0" "$@" || true
+    fi
+  done < <(loginctl list-sessions --no-legend 2>/dev/null || true)
+}
+
+offer_notify() {
+  local cli=$1 action=""
+  if command -v omarchy-notification-send >/dev/null 2>&1; then
+    omarchy-notification-send -u normal --sticky --app-name eGPU \
+      "eGPU plugged in" \
+      "Reattach it? PCI is rescanned only if you choose Reattach." \
+      --action Reattach "$cli" reattach
+    return 0
+  fi
+  if ! command -v notify-send >/dev/null 2>&1; then
+    echo "eGPU plugged in. Run: $cli reattach" >&2
+    return 0
+  fi
+  action=$(notify-send -a eGPU -u normal -t 0 \
+    --action=reattach=Reattach \
+    --action=dismiss=Dismiss \
+    --wait \
+    "eGPU plugged in" \
+    "Reattach it? PCI is rescanned only if you choose Reattach." || true)
+  [[ $action == reattach ]] || return 0
+  exec "$cli" reattach
+}
+
+if [[ $(id -u) -eq 0 && -z ${EGPU_REPLUG_AS_USER:-} ]]; then
+  dispatch_user "$@"
+  exit 0
+fi
+
+# A dock add and the eGPU add land together. One of them notifies.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/egpu-replug-offer.lock"
+flock -n 9 || exit 0
+
+# udev passes the thunderbolt sysfs path. Docks and other peripherals return
+# before the settle delay. A manual run with no path still offers below.
+if [[ -n ${1:-} ]]; then
+  gpu_like "$1" || exit 0
+fi
+
+sleep "$SETTLE"
+
+cli=$(resolve_cli) || exit 0
+out=$("$cli" status 2>/dev/null || true)
+case $out in
+  "eGPU attached:"*) exit 0 ;;
+esac
+
+offer_notify "$cli"
