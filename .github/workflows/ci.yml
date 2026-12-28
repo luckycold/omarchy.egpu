@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Shell checks and behavior tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: bash -n
+        run: |
+          set -euo pipefail
+          scripts=(
+            bin/egpu
+            extras/*.sh
+            extras/egpu-pci-ctl
+            extras/egpu-replug-offer
+            tests/*.sh
+          )
+          for script in "${scripts[@]}"; do
+            echo "bash -n $script"
+            bash -n "$script"
+          done
+
+      - name: shellcheck
+        run: |
+          set -euo pipefail
+          shellcheck --version
+          shellcheck \
+            bin/egpu \
+            extras/*.sh \
+            extras/egpu-pci-ctl \
+            extras/egpu-replug-offer \
+            tests/*.sh
+
+      - name: Behavior tests
+        run: bash tests/egpu-behavior.sh
