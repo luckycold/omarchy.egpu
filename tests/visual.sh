@@ -59,7 +59,7 @@ wait_pane() {
   local start now
   start=$(date +%s)
   while true; do
-    if tmux -L "$sock" capture-pane -p -t "$session" | grep -qF "$needle"; then
+    if grep -qF "$needle" <<<"$(tmux -L "$sock" capture-pane -p -t "$session")"; then
       return 0
     fi
     now=$(date +%s)
